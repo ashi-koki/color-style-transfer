@@ -10,7 +10,7 @@ Usage:
     # 1) Extract a style profile from a reference image
     python color_style.py extract example/source.jpg -o example/style.json
 
-    # 2) Apply that style to a new image (default: per-channel tone-curve matching)
+    # 2) Apply that style to a new image (default: `lab` — see METHODS below)
     python color_style.py apply example/test.jpg example/style.json -o out.jpg
 
     # 3) One-step shortcut: extract + apply
@@ -19,10 +19,26 @@ Usage:
     # 4) Just print the dominant palette
     python color_style.py palette example/source.jpg --colors 6
 
+METHODS (--method):
+    lab     (default)  Luminance histogram matching + chroma (a,b) mean/std in
+             Lab space. Smooth, avoids the color fringing/speckles that can come
+             from matching R/G/B independently. Recommended for most images.
+    curves  Exact per-channel R/G/B histogram matching. Most faithful to the
+             reference's per-channel tone curves, but can produce colored
+             speckles along high-contrast edges.
+    stats   Pure Reinhard transfer (match mean/std of L,a,b). Softest.
+
+OPTIONAL PARAMETERS:
+    --strength  0.0~1.0   Blend toward the result (1.0 = full). Default 1.0.
+    --harmonize 0~100     Percentage. After styling, gently pull every color
+             toward its nearest palette color (edge-preserving) to reduce harsh
+             color contrast between large blocks. 0 = off (default).
+
 As a library:
     import color_style as cs
     profile = cs.extract_profile("example/source.jpg")
-    cs.apply_profile("example/test.jpg", profile, "out.jpg")
+    cs.apply_profile("example/test.jpg", profile, "out.jpg",
+                     method="lab", strength=1.0, harmonize=0.0)
 """
 
 import argparse
@@ -30,7 +46,7 @@ import json
 import os
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter
 
 CHANNELS = "RGB"
 
@@ -100,7 +116,7 @@ def extract_palette(arr, k=6, seed=0):
 
 
 # --------------------------------------------------------------------------- #
-# 2) Tone curves: per-channel inverse-CDF LUT used for histogram matching
+# 2) Tone curves: per-channel inverse-CDF LUTs used for histogram matching
 # --------------------------------------------------------------------------- #
 def _inverse_cdf(cdf_norm, n=256):
     """Inverse of a normalized CDF: inv[q] = smallest level with cdf >= q/(n-1)."""
@@ -114,7 +130,7 @@ def _inverse_cdf(cdf_norm, n=256):
 
 
 def extract_tone_curves(arr):
-    """Return (tone_curves, cdfs). tone_curves[c] is a 256-entry color curve."""
+    """Return (tone_curves, cdfs). tone_curves[c] is a 256-entry color curve for R/G/B."""
     curves, cdfs = {}, {}
     for i, name in enumerate(CHANNELS):
         ch = arr[..., i].ravel().astype(np.uint8)
@@ -126,8 +142,18 @@ def extract_tone_curves(arr):
     return curves, cdfs
 
 
+def _extract_l_curve(arr):
+    """Luminance (Lab L) inverse CDF, used by the `lab` method."""
+    L = _rgb_to_lab(arr / 255.0)[..., 0]                      # 0..100
+    Li = np.clip(np.round(L / 100.0 * 255.0).astype(np.uint8), 0, 255)
+    hist = np.bincount(Li.ravel(), minlength=256).astype(np.float64)
+    cdf = np.cumsum(hist)
+    cdf_norm = cdf / cdf[-1] if cdf[-1] > 0 else np.ones(256)
+    return _inverse_cdf(cdf_norm).tolist()
+
+
 # --------------------------------------------------------------------------- #
-# 3) Lab statistics (for the optional Reinhard-style method)
+# 3) Lab color-space helpers
 # --------------------------------------------------------------------------- #
 _SRGB2XYZ = np.array([[0.4124564, 0.3575761, 0.1804375],
                       [0.2126729, 0.7151522, 0.0721750],
@@ -175,6 +201,7 @@ def extract_profile(ref_path, k=6, seed=0):
     im = load_rgb(ref_path)
     arr = to_array(im)
     curves, _ = extract_tone_curves(arr)
+    curves["L"] = _extract_l_curve(arr)
     means = {c: float(arr[..., i].mean()) for i, c in enumerate(CHANNELS)}
     return {
         "reference": os.path.basename(ref_path),
@@ -187,7 +214,7 @@ def extract_profile(ref_path, k=6, seed=0):
 
 
 def _apply_curves(src, profile):
-    """Per-channel histogram matching: align the target's tone curves to the ref."""
+    """Per-channel RGB histogram matching (most faithful, can produce speckles)."""
     curves = profile["tone_curves"]
     out = np.empty_like(src)
     for i, name in enumerate(CHANNELS):
@@ -203,7 +230,7 @@ def _apply_curves(src, profile):
 
 
 def _apply_stats(src, profile):
-    """Reinhard transfer: match Lab mean/std. Softer, content-independent."""
+    """Reinhard transfer: match Lab mean/std for L, a and b."""
     stats = profile["lab_stats"]
     ref_mean = np.asarray(stats["mean"])
     ref_std = np.asarray(stats["std"])
@@ -215,16 +242,96 @@ def _apply_stats(src, profile):
     return _lab_to_rgb(lab_t) * 255.0
 
 
-def apply_profile(src_path, profile, dst_path, method="curves", strength=1.0):
-    """Apply a style profile to an image and save it. strength: 0..1 (1 = full)."""
+def _apply_lab(src, profile):
+    """Luminance histogram matching + chroma (a,b) Reinhard transfer. Speckle-free."""
+    curves = profile["tone_curves"]
+    stats = profile["lab_stats"]
+    ref_mean = np.asarray(stats["mean"])
+    ref_std = np.asarray(stats["std"])
+
+    lab = _rgb_to_lab(src / 255.0)
+    out = lab.copy()
+
+    # Luminance: histogram matching (transfers the tone curve)
+    if "L" in curves:
+        L = lab[..., 0]
+        Li = np.clip(np.round(L / 100.0 * 255.0).astype(np.uint8), 0, 255)
+        hist = np.bincount(Li.ravel(), minlength=256).astype(np.float64)
+        cdf = np.cumsum(hist)
+        cdf_norm = cdf / cdf[-1] if cdf[-1] > 0 else np.ones(256)
+        rank = cdf_norm[Li]
+        l_curve = np.asarray(curves["L"], dtype=np.float64)
+        idx = np.clip(np.round(rank * 255).astype(np.int64), 0, 255)
+        out[..., 0] = l_curve[idx] / 255.0 * 100.0
+    else:
+        out[..., 0] = (lab[..., 0] - lab[..., 0].mean()) * (
+            ref_std[0] / lab[..., 0].std()) + ref_mean[0]
+
+    # Chroma: Reinhard mean/std on a and b (transfers the color cast, e.g. cyan)
+    for i in (1, 2):
+        ch = lab[..., i]
+        ratio = ref_std[i] / (ch.std() + 1e-4)
+        out[..., i] = (ch - ch.mean()) * ratio + ref_mean[i]
+
+    return _lab_to_rgb(out) * 255.0
+
+
+def _harmonize(src_rgb, profile, strength):
+    """Pull every color toward its nearest palette color (edge-preserving).
+
+    Reduces harsh contrast between large color blocks by snapping colors toward
+    the style's own colors, while smoothing the pull field so adjacent regions
+    stay locally plausible (no hard posterize).
+    """
+    if strength <= 0:
+        return src_rgb
+    pal = np.array([c["rgb"] for c in profile.get("palette", [])], dtype=np.float32)
+    if len(pal) == 0:
+        return src_rgb
+
+    pal_lab = _rgb_to_lab(pal / 255.0)
+    src_lab = _rgb_to_lab(src_rgb / 255.0)
+    h, w = src_lab.shape[:2]
+
+    flat = src_lab.reshape(-1, 3).astype(np.float32)
+    d2 = ((flat[:, None, :] - pal_lab[None, :, :]) ** 2).sum(-1)
+    target_lab = pal_lab[d2.argmin(-1)].reshape(h, w, 3)
+
+    # Smooth the pull field at low resolution (fast) then upsample, so the
+    # palette assignment changes gradually across regions rather than abruptly.
+    target_rgb = np.clip(_lab_to_rgb(target_lab) * 255.0, 0, 255).astype(np.uint8)
+    big = max(h, w)
+    scale = 512.0 / big if big > 512 else 1.0
+    sh, sw = int(round(h * scale)), int(round(w * scale))
+    small = Image.fromarray(target_rgb).resize((sw, sh), Image.LANCZOS)
+    radius = max(1.0, (min(h, w) / 120.0) * scale)
+    small = small.filter(ImageFilter.GaussianBlur(radius))
+    blurred_rgb = np.asarray(small.resize((w, h), Image.BILINEAR), dtype=np.float32) / 255.0
+    target_lab_smooth = _rgb_to_lab(blurred_rgb)
+
+    out_lab = src_lab + strength * (target_lab_smooth - src_lab)
+    return np.clip(_lab_to_rgb(out_lab) * 255.0, 0, 255)
+
+
+def apply_profile(src_path, profile, dst_path, method="lab", strength=1.0, harmonize=0.0):
+    """Apply a style profile to an image and save it.
+
+    method: 'lab' (default) | 'curves' | 'stats'
+    strength: 0..1  (blend with the original)
+    harmonize: 0..1  (palette pull strength; CLI passes this as 0..100)
+    """
     src = to_array(load_rgb(src_path))
-    if method == "curves":
+    if method == "lab":
+        out = _apply_lab(src, profile)
+    elif method == "curves":
         out = _apply_curves(src, profile)
     elif method == "stats":
         out = _apply_stats(src, profile)
     else:
-        raise ValueError(f"unknown method: {method} (use 'curves' or 'stats')")
+        raise ValueError(f"unknown method: {method} (use 'lab', 'curves' or 'stats')")
 
+    if harmonize > 0:
+        out = _harmonize(out, profile, harmonize)
     if strength < 1.0:
         out = src * (1 - strength) + out * strength
     out = np.clip(out, 0, 255).astype(np.uint8)
@@ -248,20 +355,32 @@ def _cmd_extract(args):
 def _cmd_apply(args):
     with open(args.profile, encoding="utf-8") as f:
         profile = json.load(f)
-    apply_profile(args.src, profile, args.out, method=args.method, strength=args.strength)
-    print(f"Styled -> {args.out}  (method={args.method}, strength={args.strength})")
+    apply_profile(args.src, profile, args.out, method=args.method,
+                  strength=args.strength, harmonize=args.harmonize / 100.0)
+    print(f"Styled -> {args.out}  (method={args.method}, strength={args.strength}, "
+          f"harmonize={args.harmonize}%)")
 
 
 def _cmd_transfer(args):
     profile = extract_profile(args.ref, k=args.colors)
-    apply_profile(args.input, profile, args.out, method=args.method, strength=args.strength)
-    print(f"Styled -> {args.out}  (ref={args.ref}, method={args.method})")
+    apply_profile(args.input, profile, args.out, method=args.method,
+                  strength=args.strength, harmonize=args.harmonize / 100.0)
+    print(f"Styled -> {args.out}  (ref={args.ref}, method={args.method}, "
+          f"harmonize={args.harmonize}%)")
 
 
 def _cmd_palette(args):
     profile = extract_profile(args.ref, k=args.colors)
     for c in profile["palette"]:
         print(f"{c['hex']}  {c['rgb']}  {c['share']*100:.1f}%")
+
+
+def _add_apply_args(p):
+    p.add_argument("-o", "--out", required=True)
+    p.add_argument("--method", choices=["lab", "curves", "stats"], default="lab")
+    p.add_argument("--strength", type=float, default=1.0)
+    p.add_argument("--harmonize", type=float, default=0.0,
+                   help="0-100 (percent). Pull colors toward the nearest palette color.")
 
 
 def main():
@@ -279,17 +398,13 @@ def main():
     a = sub.add_parser("apply", help="apply a style profile to a target image")
     a.add_argument("src")
     a.add_argument("profile")
-    a.add_argument("-o", "--out", required=True)
-    a.add_argument("--method", choices=["curves", "stats"], default="curves")
-    a.add_argument("--strength", type=float, default=1.0)
+    _add_apply_args(a)
     a.set_defaults(func=_cmd_apply)
 
     t = sub.add_parser("transfer", help="extract + apply in one step")
     t.add_argument("ref")
     t.add_argument("input")
-    t.add_argument("-o", "--out", required=True)
-    t.add_argument("--method", choices=["curves", "stats"], default="curves")
-    t.add_argument("--strength", type=float, default=1.0)
+    _add_apply_args(t)
     t.add_argument("--colors", type=int, default=6)
     t.set_defaults(func=_cmd_transfer)
 

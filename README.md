@@ -13,11 +13,26 @@
 ## 它能做什么 / What it does
 
 - 从参考图提取 **主色板（palette）**：用 K-Means 聚类得到占比最高的若干颜色。
-- 从参考图提取 **颜色曲线（tone curves）**：逐通道（R/G/B）的逆累积分布，共 3×256 级查找表，精确记录它的明暗与色彩平衡。
+- 从参考图提取 **颜色曲线（tone curves）**：逐通道（R/G/B）的逆累积分布，共 3×256 级查找表（另含 1 条亮度 L 曲线），精确记录它的明暗与色彩平衡。
 - 把以上两者打包成一个 **style.json 画像**，之后可反复套用到任意图片。
-- 提供两种套用方式：`curves`（逐通道直方图/曲线匹配，效果最忠实）与 `stats`（Lab 空间均值/方差迁移，更柔和）。
+- 提供三种套用方式（见下方「方法说明」）：`lab`（默认，平滑无噪点）、`curves`（最忠实但边缘可能出色斑）、`stats`（最柔和）。
+- 可选参数 `--harmonize 0~100`（百分比）：把颜色向主色板中最接近的颜色「拉近」，用于降低大色块之间的生硬反差。
 
 **原理一句话 / One-line principle:** 把目标图的亮度与色彩分布「对齐」到参考图——不是神经网络风格迁移，而是经典、可解释、零额外依赖的直方图/曲线匹配。
+
+---
+
+## 方法说明 / Methods & parameters
+
+| 方法 `--method` | 原理 | 特点 |
+|---|---|---|
+| `lab`（默认） | Lab 空间：亮度 L 直方图匹配 + 色度 a/b 均值/方差迁移 | 平滑、无边缘色斑，推荐 |
+| `curves` | 逐通道 R/G/B 直方图匹配（3 条独立颜色曲线） | 最忠实复刻每条通道，但高反差边缘可能产生彩色斑点 |
+| `stats` | 纯 Reinhard：Lab 的 L/a/b 均值/方差整体迁移 | 最柔和，但色调走向略保守 |
+
+**`--harmonize`（0~100，百分比，默认 0 = 关闭）**：套用风格后，把每个颜色向其**主色板里最接近的颜色**逐渐拉近（并做了边缘保持的平滑，避免生硬地强制换色），用于降低大色块之间的生硬反差。值越大趋近越强；一般 30~60% 观感较自然。
+
+> 为什么 `curves` 会有斑点：R/G/B 三个通道用三条不同的单调曲线**各自独立**拉伸，边缘抗锯齿造成的细微通道差异会被放大成肉眼可见的彩色斑点；`lab` 只对亮度做直方图匹配、色度整体迁移，因此不会有这个问题。
 
 ---
 
@@ -55,7 +70,7 @@ pip install matplotlib            # 可选（只想用 report.py 时）
 # ① 从参考图提取风格画像
 python color_style.py extract example/source.jpg -o example/style.json
 
-# ② 把风格套到另一张图（默认 curves：逐通道曲线匹配，最忠实）
+# ② 把风格套到另一张图（默认 lab：平滑、无边缘色斑）
 python color_style.py apply example/test.jpg example/style.json -o out.jpg
 
 # ③ 一步到位：提取 + 套用
@@ -65,9 +80,10 @@ python color_style.py transfer example/source.jpg example/test.jpg -o out.jpg
 python color_style.py palette example/source.jpg --colors 6
 
 # 可选参数
-#   --method curves|stats   套用方式（默认 curves）
-#   --strength 0.0~1.0      强度（1.0 = 完全套用；越小越接近原图）
-#   --colors N              主色板颜色数量（默认 6）
+#   --method lab|curves|stats  套用方式（默认 lab）
+#   --strength 0.0~1.0         强度（1.0 = 完全套用；越小越接近原图）
+#   --harmonize 0~100          颜色向主色板趋近的程度（百分比；0 = 关闭）
+#   --colors N                 主色板颜色数量（默认 6）
 ```
 
 ### 作为库 / As a library
@@ -76,9 +92,11 @@ python color_style.py palette example/source.jpg --colors 6
 import color_style as cs
 
 profile = cs.extract_profile("example/source.jpg", k=6)   # 提取风格
-cs.apply_profile("example/test.jpg", profile, "out.jpg")  # 套用风格
+cs.apply_profile("example/test.jpg", profile, "out.jpg")  # 套用风格（默认 method="lab"）
 # 更柔和：
 cs.apply_profile("example/test.jpg", profile, "out.jpg", method="stats", strength=0.8)
+# 降低大色块反差（harmonize 0~1）：
+cs.apply_profile("example/test.jpg", profile, "out.jpg", method="lab", harmonize=0.5)
 ```
 
 ---
@@ -149,7 +167,7 @@ python color_style.py apply example/test.jpg example/style.json -o example/test_
 
 <p align="center"><img src="example/test_compare.jpg" alt="before / after" width="720"></p>
 
-> 数值上，套用后整图均值从 (R195.9, G183.8, B176.3) 变为 (R151.6, G198.4, B202.1)，与参考图 (R150.2, G198.4, B202.1) 几乎一致——颜色曲线被正确迁移。
+> 数值上，套用后整图均值从 (R195.9, G183.8, B176.3) 变为 (R152.1, G198.1, B199.9)，与参考图 (R150.2, G198.4, B202.1) 十分接近——亮度与色相被正确迁移。
 
 ---
 
